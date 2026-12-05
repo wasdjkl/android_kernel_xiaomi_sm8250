@@ -1,6 +1,6 @@
-# 只为验证 lmi 内核 config 片段（LXC/Docker 能力）能否真实编译通过。
-# 不产出刷机包，不做发布，仅生成 Image 与 .config 供核对。
-name: Build lmi kernel
+# 为 lmi 编译带 Droidspaces + SukiSU-Nova 的内核，并产出可刷的 boot.img。
+# 仅用于 fork 内验证，不向上游提 PR。
+name: Build lmi kernel (Droidspaces + SukiSU)
 
 on:
   push:
@@ -13,9 +13,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
-      - name: 检出源码
+      - name: 检出内核源码
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -25,87 +25,153 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev \
-            rsync cpio kmod zip unzip python3 perl \
-            device-tree-compiler \
+            rsync cpio kmod zip unzip python3 python3-pip perl patch \
+            device-tree-compiler git \
             clang-12 lld-12 llvm-12 \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
           clang-12 --version | head -1
-          ld.lld-12 --version | head -1
+          pip3 install --quiet --user mkbootimg 2>&1 | tail -2 || echo "mkbootimg 安装失败，后面打包步骤会跳过"
 
       - name: 生成基线 .config
         run: |
-          # 基础 defconfig 与设备树 BoardConfigCommon.mk 第 92 行一致
           make O=out ARCH=arm64 CC=clang-12 vendor/kona-perf_defconfig
-          echo "base config lines: $(wc -l < out/.config)"
+          echo "base lines: $(wc -l < out/.config)"
 
-      - name: 叠加 config 片段（与 TARGET_KERNEL_CONFIG 顺序一致）
+      - name: 集成 SukiSU-Nova 到 drivers/kernelsu
         run: |
-          # 顺序: kona-perf_defconfig -> debugfs.config -> sm8250-common.config -> lmi.config
-          # 采用 append + olddefconfig，与 AndroidKernel.mk 的 KERNEL_CONFIG_OVERRIDE 行为等价
+          set -e
+          # 只拉 kernel/ 目录，避免下载整个管理器工程
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/SukiSU-Nova/SukiSU-Nova.git sukisu
+          git -C sukisu sparse-checkout set kernel
+          echo "--- SukiSU kernel 目录 ---"
+          ls sukisu/kernel | head -20
+
+          cp -r sukisu/kernel drivers/kernelsu
+          # 目录内提供 Makefile，确保 kbuild 能进入（Kbuild 亦可，但显式更稳）
+          if [ ! -f drivers/kernelsu/Makefile ] && [ -f drivers/kernelsu/Kbuild ]; then
+            printf 'obj-y += ../kernelsu/\n' > /dev/null
+            cp drivers/kernelsu/Kbuild drivers/kernelsu/Makefile
+          fi
+
+          # drivers/Kconfig：在最后一个 endmenu 前挂载 Kconfig
+          python3 - <<'PY'
+          p = 'drivers/Kconfig'
+          s = open(p).read()
+          if 'drivers/kernelsu/Kconfig' not in s:
+              idx = s.rfind('endmenu')
+              s = s[:idx] + 'source "drivers/kernelsu/Kconfig"\n\n' + s[idx:]
+              open(p, 'w').write(s)
+              print('drivers/Kconfig 已插入 source 行')
+          else:
+              print('drivers/Kconfig 已存在，跳过')
+          PY
+
+          # drivers/Makefile：追加 obj 行
+          grep -q 'kernelsu' drivers/Makefile || \
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          tail -3 drivers/Makefile
+
+      - name: 应用 Droidspaces non-GKI 补丁
+        run: |
+          # xt_qtaguid.c 在 Lineage 内核里不存在，补丁 01 不适用，跳过
+          P="droidspaces-patches/02.fix_restore_cgroup_file_prefix_handling.patch"
+          if [ -f "$P" ]; then
+            echo "--- dry-run ---"
+            if patch -p1 --dry-run < "$P"; then
+              patch -p1 < "$P"
+              echo "cgroup 补丁已应用"
+            else
+              echo "!! 补丁上下文不匹配，跳过（不阻塞编译）"
+            fi
+          else
+            echo "补丁文件不存在，跳过"
+          fi
+
+      - name: 叠加 config 并 olddefconfig
+        run: |
           cat arch/arm64/configs/vendor/debugfs.config \
               arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
               arch/arm64/configs/vendor/xiaomi/lmi.config >> out/.config
           make O=out ARCH=arm64 CC=clang-12 olddefconfig
 
-      - name: 核验容器相关配置是否真正生效
+      - name: 核验配置是否真正生效
         run: |
-          echo "===== 应全部为 y ====="
-          for s in UTS_NS IPC_NS PID_NS NET_NS CGROUP_DEVICE CGROUP_PIDS \
-                   NET_CLS_CGROUP BLK_DEV_THROTTLING POSIX_MQUEUE SECCOMP_FILTER \
-                   BRIDGE_NETFILTER NETFILTER_XT_MATCH_ADDRTYPE MACVLAN; do
+          echo "===== Droidspaces 必需项（应全为 y）====="
+          fail=0
+          for s in SYSCTL SYSVIPC POSIX_MQUEUE NAMESPACES PID_NS UTS_NS IPC_NS NET_NS \
+                   SECCOMP SECCOMP_FILTER CGROUPS CGROUP_DEVICE CGROUP_SCHED \
+                   FAIR_GROUP_SCHED CGROUP_FREEZER CGROUP_NET_PRIO MEMCG MEMCG_SWAP \
+                   CFS_BANDWIDTH CGROUP_PIDS CGROUP_CPUACCT DEVTMPFS OVERLAY_FS \
+                   TMPFS_POSIX_ACL TMPFS_XATTR FW_LOADER BLK_DEV_LOOP EXT4_FS FUSE_FS TUN \
+                   VETH BRIDGE NETFILTER BRIDGE_NETFILTER NF_CONNTRACK IP_NF_IPTABLES \
+                   IP_NF_FILTER NF_NAT NF_TABLES IP_NF_TARGET_MASQUERADE MACVLAN \
+                   IP6_NF_NAT IP6_NF_TARGET_MASQUERADE IP_MULTIPLE_TABLES \
+                   NETFILTER_XT_MATCH_ADDRTYPE IP_SET NETFILTER_XT_SET \
+                   IP_NF_TARGET_REJECT NETFILTER_XT_TARGET_LOG; do
             line=$(grep -E "^CONFIG_${s}=" out/.config || true)
-            if [ -z "$line" ]; then
-              echo "MISS CONFIG_${s} 未出现在 .config"
-            elif echo "$line" | grep -q '=y'; then
+            if echo "$line" | grep -q '=y'; then
               echo "OK   $line"
             else
-              echo "FAIL $line  (期望 =y，可能被 Kconfig 依赖丢弃)"
+              echo "FAIL CONFIG_${s} -> '${line}'"
+              fail=$((fail+1))
             fi
           done
-          echo "===== USER_NS 应保持关闭 ====="
-          grep -E 'CONFIG_USER_NS' out/.config || echo "CONFIG_USER_NS 未出现（默认关闭，符合预期）"
-          echo "===== 基线依赖项 ====="
-          grep -E '^CONFIG_(CGROUPS|MEMCG|OVERLAY_FS|VETH|TUN|BRIDGE|NETFILTER_ADVANCED|NETFILTER_XTABLES|IP_NF_IPTABLES)=' out/.config
+          echo "===== 应保持关闭 ====="
+          grep -E 'CONFIG_USER_NS|CONFIG_ANDROID_PARANOID_NETWORK' out/.config
+          echo "===== SukiSU 相关 ====="
+          grep -E '^CONFIG_(KSU|KPM|KPROBES|KALLSYMS|KALLSYMS_ALL|EXT4_FS)=' out/.config
+          echo "===== 失败计数: $fail ====="
 
-      - name: 编译内核 Image
+      - name: 编译内核 Image 与 dtb
         run: |
           make -j"$(nproc)" O=out ARCH=arm64 \
             CC=clang-12 LD=ld.lld-12 AR=llvm-ar-12 NM=llvm-nm-12 \
             OBJCOPY=llvm-objcopy-12 OBJDUMP=llvm-objdump-12 STRIP=llvm-strip-12 \
             CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            Image 2>&1 | tail -60
+            Image dtbs 2>&1 | tail -80
           ls -lh out/arch/arm64/boot/Image
+          echo "--- 与 lmi 相关的 dtb ---"
+          find out/arch/arm64/boot/dts -name '*lmi*' | head -20
 
-      - name: 尝试编译 dtb（失败不阻塞）
+      - name: 打包 boot.img
         continue-on-error: true
         run: |
-          make -j"$(nproc)" O=out ARCH=arm64 \
-            CC=clang-12 LD=ld.lld-12 AR=llvm-ar-12 NM=llvm-nm-12 \
-            OBJCOPY=llvm-objcopy-12 OBJDUMP=llvm-objdump-12 STRIP=llvm-strip-12 \
-            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            dtbs 2>&1 | tail -30 || echo "dtbs 编译失败，仅记录"
+          export PATH="$HOME/.local/bin:$PATH"
+          if ! command -v mkbootimg >/dev/null; then echo "mkbootimg 不可用，跳过"; exit 0; fi
+          DTB=$(find out/arch/arm64/boot/dts -name 'lmi-sm8250.dtb' | head -1)
+          [ -z "$DTB" ] && DTB=$(find out/arch/arm64/boot/dts -name '*lmi*.dtb' | head -1)
+          echo "DTB=$DTB"
+          CMDLINE="androidboot.hardware=qcom androidboot.console=ttyMSM0 androidboot.memcg=1 lpm_levels.sleep_disabled=1 msm_rtb.filter=0x237 service_locator.enable=1 androidboot.usbcontroller=a600000.dwc3 swiotlb=2048 loop.max_part=7 cgroup.memory=nokmem,nosocket reboot=panic_warm androidboot.fstab_suffix=qcom androidboot.init_fatal_reboot_target=recovery"
+          mkbootimg --kernel out/arch/arm64/boot/Image \
+            ${DTB:+--dtb "$DTB"} \
+            --header_version 2 --pagesize 4096 --base 0x00000000 \
+            --cmdline "$CMDLINE" -o boot.img
+          ls -lh boot.img
 
-      - name: 汇总构建产物信息
+      - name: 汇总
         if: always()
         run: |
           {
             echo "commit: $(git rev-parse HEAD)"
             echo "kernel release: $(make O=out -s kernelrelease 2>/dev/null || echo n/a)"
-            echo "--- Image ---"
             ls -l out/arch/arm64/boot/Image 2>/dev/null || echo "Image 未生成"
-            echo "--- config 关键项 ---"
-            grep -E 'CONFIG_(UTS_NS|IPC_NS|PID_NS|NET_NS|USER_NS|CGROUP_DEVICE|CGROUP_PIDS|NET_CLS_CGROUP|BLK_DEV_THROTTLING|POSIX_MQUEUE|SECCOMP_FILTER|BRIDGE_NETFILTER|NETFILTER_XT_MATCH_ADDRTYPE|MACVLAN)=' out/.config 2>/dev/null
+            ls -l boot.img 2>/dev/null || echo "boot.img 未生成"
+            echo "--- config 快照 ---"
+            cp out/.config config-snapshot.txt 2>/dev/null && echo "config-snapshot.txt 已生成"
           } | tee build-summary.txt
 
       - name: 上传产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: lmi-kernel-lxc-docker
+          name: lmi-kernel-droidspaces-sukisu
           path: |
             out/arch/arm64/boot/Image
-            out/arch/arm64/boot/dts/**/*.dtb
-            out/.config
+            boot.img
+            config-snapshot.txt
             build-summary.txt
+            out/arch/arm64/boot/dts/**/*.dtb
+            out/arch/arm64/boot/dts/**/*.dtbo
           retention-days: 14
           if-no-files-found: warn
