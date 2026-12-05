@@ -1,2 +1,5 @@
 *.c   diff=cpp
 *.h   diff=cpp
+
+# 强制 drivers/kernelsu 统一 LF 行尾，避免 CRLF 造成全文件假改动
+drivers/kernelsu/** text eol=lf

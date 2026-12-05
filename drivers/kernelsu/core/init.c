@@ -10,7 +10,7 @@
 #include "policy/allowlist.h"
 #include "policy/app_profile.h"
 #include "policy/feature.h"
-#include "klog.h"
+#include "klog.h" // IWYU pragma: keep
 #include "manager/manager_observer.h"
 #include "manager/throne_tracker.h"
 #include "hook/syscall_hook_manager.h"
@@ -148,17 +148,20 @@ int __init kernelsu_init(void)
 
     pr_info("initializing symbol resolver\n");
     ksu_init_symbol_resolver();
+
     ret = ksu_selinux_inode_init();
     if (ret) {
         put_cred(ksu_cred);
         ksu_cred = NULL;
         return ret;
     }
+
     if (spoof_release || spoof_version) {
         ksu_spoof_version(spoof_release, spoof_version);
     }
 
     ksu_syscall_hook_init();
+
     ksu_feature_init();
     ksu_sulog_init();
     ksu_adb_root_init();
@@ -166,10 +169,12 @@ int __init kernelsu_init(void)
     ksu_selinux_hide_init();
     ksu_avc_spoof_init();
     ksu_shell_su_adb_only_init();
+
     ksu_supercalls_init();
     ksu_app_profile_init();
     ksu_extension_init();
     ksu_extension_register_all();
+
     if (ksu_late_loaded) {
         pr_info("late load mode, skipping kprobe hooks\n");
 
@@ -206,10 +211,15 @@ int __init kernelsu_init(void)
 
     } else {
         ksu_syscall_hook_manager_init();
+
         ksu_allowlist_init();
+
         ksu_throne_tracker_init();
+
         ksu_ksud_init();
+
         ksu_preinit_init();
+
         ksu_file_wrapper_init();
     }
 
@@ -268,6 +278,6 @@ MODULE_AUTHOR("weishu");
 MODULE_DESCRIPTION("Android KernelSU");
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0) /* 4.19: MODULE_IMPORT_NS 不存在 */
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 #endif
