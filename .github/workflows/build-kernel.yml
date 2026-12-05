@@ -1,0 +1,111 @@
+# 只为验证 lmi 内核 config 片段（LXC/Docker 能力）能否真实编译通过。
+# 不产出刷机包，不做发布，仅生成 Image 与 .config 供核对。
+name: Build lmi kernel
+
+on:
+  push:
+    branches: [ lxc-docker ]
+    paths:
+      - 'arch/arm64/configs/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            rsync cpio kmod zip unzip python3 perl \
+            device-tree-compiler \
+            clang-12 lld-12 llvm-12 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          clang-12 --version | head -1
+          ld.lld-12 --version | head -1
+
+      - name: 生成基线 .config
+        run: |
+          # 基础 defconfig 与设备树 BoardConfigCommon.mk 第 92 行一致
+          make O=out ARCH=arm64 CC=clang-12 vendor/kona-perf_defconfig
+          echo "base config lines: $(wc -l < out/.config)"
+
+      - name: 叠加 config 片段（与 TARGET_KERNEL_CONFIG 顺序一致）
+        run: |
+          # 顺序: kona-perf_defconfig -> debugfs.config -> sm8250-common.config -> lmi.config
+          # 采用 append + olddefconfig，与 AndroidKernel.mk 的 KERNEL_CONFIG_OVERRIDE 行为等价
+          cat arch/arm64/configs/vendor/debugfs.config \
+              arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
+              arch/arm64/configs/vendor/xiaomi/lmi.config >> out/.config
+          make O=out ARCH=arm64 CC=clang-12 olddefconfig
+
+      - name: 核验容器相关配置是否真正生效
+        run: |
+          echo "===== 应全部为 y ====="
+          for s in UTS_NS IPC_NS PID_NS NET_NS CGROUP_DEVICE CGROUP_PIDS \
+                   NET_CLS_CGROUP BLK_DEV_THROTTLING POSIX_MQUEUE SECCOMP_FILTER \
+                   BRIDGE_NETFILTER NETFILTER_XT_MATCH_ADDRTYPE MACVLAN; do
+            line=$(grep -E "^CONFIG_${s}=" out/.config || true)
+            if [ -z "$line" ]; then
+              echo "MISS CONFIG_${s} 未出现在 .config"
+            elif echo "$line" | grep -q '=y'; then
+              echo "OK   $line"
+            else
+              echo "FAIL $line  (期望 =y，可能被 Kconfig 依赖丢弃)"
+            fi
+          done
+          echo "===== USER_NS 应保持关闭 ====="
+          grep -E 'CONFIG_USER_NS' out/.config || echo "CONFIG_USER_NS 未出现（默认关闭，符合预期）"
+          echo "===== 基线依赖项 ====="
+          grep -E '^CONFIG_(CGROUPS|MEMCG|OVERLAY_FS|VETH|TUN|BRIDGE|NETFILTER_ADVANCED|NETFILTER_XTABLES|IP_NF_IPTABLES)=' out/.config
+
+      - name: 编译内核 Image
+        run: |
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang-12 LD=ld.lld-12 AR=llvm-ar-12 NM=llvm-nm-12 \
+            OBJCOPY=llvm-objcopy-12 OBJDUMP=llvm-objdump-12 STRIP=llvm-strip-12 \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            Image 2>&1 | tail -60
+          ls -lh out/arch/arm64/boot/Image
+
+      - name: 尝试编译 dtb（失败不阻塞）
+        continue-on-error: true
+        run: |
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang-12 LD=ld.lld-12 AR=llvm-ar-12 NM=llvm-nm-12 \
+            OBJCOPY=llvm-objcopy-12 OBJDUMP=llvm-objdump-12 STRIP=llvm-strip-12 \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            dtbs 2>&1 | tail -30 || echo "dtbs 编译失败，仅记录"
+
+      - name: 汇总构建产物信息
+        if: always()
+        run: |
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "kernel release: $(make O=out -s kernelrelease 2>/dev/null || echo n/a)"
+            echo "--- Image ---"
+            ls -l out/arch/arm64/boot/Image 2>/dev/null || echo "Image 未生成"
+            echo "--- config 关键项 ---"
+            grep -E 'CONFIG_(UTS_NS|IPC_NS|PID_NS|NET_NS|USER_NS|CGROUP_DEVICE|CGROUP_PIDS|NET_CLS_CGROUP|BLK_DEV_THROTTLING|POSIX_MQUEUE|SECCOMP_FILTER|BRIDGE_NETFILTER|NETFILTER_XT_MATCH_ADDRTYPE|MACVLAN)=' out/.config 2>/dev/null
+          } | tee build-summary.txt
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lmi-kernel-lxc-docker
+          path: |
+            out/arch/arm64/boot/Image
+            out/arch/arm64/boot/dts/**/*.dtb
+            out/.config
+            build-summary.txt
+          retention-days: 14
+          if-no-files-found: warn
